@@ -7,7 +7,7 @@ Versioning: [semantic versioning](https://semver.org) from 1.0.0 on. A new
 check that rejects input which rendered a wrong or broken ruleset is a fix,
 not a breaking change.
 
-## Unreleased
+## 1.6.0 — 2026-11-26
 
 - New: `set-ct-zone:` statement. `set-ct-zone: 1` renders `ct zone set 1`,
   the conntrack zone of the packet, a number 0-65535 or `0x…`; any
