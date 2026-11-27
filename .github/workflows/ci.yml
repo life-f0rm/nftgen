@@ -100,7 +100,8 @@ jobs:
           # the container runs as root and has no sudo
           if [ "$(id -u)" = 0 ]; then sudo() { "$@"; }; fi
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables iproute2 git make ca-certificates
+          # netbase: /etc/protocols, where nft looks up names such as vrrp
+          sudo apt-get install -y --no-install-recommends nftables iproute2 netbase git make ca-certificates
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
