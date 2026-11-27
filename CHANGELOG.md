@@ -7,6 +7,12 @@ Versioning: [semantic versioning](https://semver.org) from 1.0.0 on. A new
 check that rejects input which rendered a wrong or broken ruleset is a fix,
 not a breaking change.
 
+## Unreleased
+
+- The `test` and `dev` extras are gone (`nftgen[test]`, `nftgen[dev]`).
+  Development tooling now installs through `uv` and `make deps`, from
+  `uv.lock`.
+
 ## 1.6.0 — 2026-11-26
 
 - New: `set-ct-zone:` statement. `set-ct-zone: 1` renders `ct zone set 1`,
