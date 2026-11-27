@@ -24,10 +24,12 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# A private repository runs every job on the self-hosted runners its
+# PRIVATE_RUNNER variable names; a public one on GitHub's.
 jobs:
   lint:
     name: lint
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.repository.private && vars.PRIVATE_RUNNER || 'ubuntu-26.04' }}
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -44,7 +46,7 @@ jobs:
   # on release day. Nothing is published.
   package:
     name: package
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.repository.private && vars.PRIVATE_RUNNER || 'ubuntu-26.04' }}
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -73,7 +75,7 @@ jobs:
 
   test:
     name: tests + nft -c (py${{ matrix.python }})
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.repository.private && vars.PRIVATE_RUNNER || 'ubuntu-26.04' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
