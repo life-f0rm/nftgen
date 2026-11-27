@@ -24,10 +24,12 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# A private repository runs every job on the self-hosted runners its
+# PRIVATE_RUNNER variable names; a public one on GitHub's.
 jobs:
   lint:
     name: lint
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.repository.private && vars.PRIVATE_RUNNER || 'ubuntu-26.04' }}
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -44,7 +46,7 @@ jobs:
   # on release day. Nothing is published.
   package:
     name: package
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.repository.private && vars.PRIVATE_RUNNER || 'ubuntu-26.04' }}
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -73,7 +75,14 @@ jobs:
 
   test:
     name: tests + nft -c (py${{ matrix.python }})
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.repository.private && vars.PRIVATE_RUNNER || 'ubuntu-26.04' }}
+    # A self-hosted runner pod can create neither a user nor a network
+    # namespace and carries one Python, so there the job runs in a privileged
+    # container on the pod's own Docker daemon. On GitHub's runners the image
+    # is empty and the job runs on the runner itself.
+    container:
+      image: ${{ github.event.repository.private && 'ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db' || '' }}
+      options: --privileged
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -81,21 +90,34 @@ jobs:
         # every Python `requires-python` (>=3.11) claims to support
         python: ["3.11", "3.12", "3.13", "3.14"]
     steps:
+      # Before the checkout: the container has no git, and without git the
+      # checkout is an archive the drift gate cannot diff.
+      - name: Install nftables + iproute2 (for nft -c and the netns harness)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          # the container runs as root and has no sudo
+          if [ "$(id -u)" = 0 ]; then sudo() { "$@"; }; fi
+          sudo apt-get update
+          # netbase: /etc/protocols, where nft looks up names such as vrrp
+          sudo apt-get install -y --no-install-recommends nftables iproute2 netbase git make ca-certificates
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      # Root in the container does not own the checkout, and git refuses a
+      # repository of another user until told it is safe.
+      - name: Trust the checkout
+        if: ${{ github.event.repository.private }}
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
       - name: Set up uv + Python
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: ${{ matrix.python }}
-
-      - name: Install nftables + iproute2 (for nft -c and the netns harness)
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables iproute2
 
       - name: Install dev dependencies
         run: make deps
@@ -103,7 +125,10 @@ jobs:
       # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor, which
       # blocks the rootless `unshare -rn nft -c` path and the netns harness.
       # Re-enable them so `nft -c` and the behavioral suite actually run.
+      # Never in the privileged container: the setting is the host's, and root
+      # there needs no unprivileged namespace.
       - name: Enable unprivileged user namespaces
+        if: ${{ !github.event.repository.private }}
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
