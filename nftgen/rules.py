@@ -18,6 +18,7 @@ from nftgen.definitions import Definitions
 from nftgen.ir import (
     _PORT_LITERAL,
     BODY_INDENT,
+    MARK_VALUE,
     PORT_PROTOS,
     SERVICE_PAIR_TYPE,
     BuildError,
@@ -161,15 +162,56 @@ def _ether_match(key: str, value) -> str:
     return f"ether {field} & {mask} == {match}"
 
 
-def _check_nat_family(verdict: str | None, families: list, rule: dict) -> None:
-    """nft refuses `ip6 saddr … snat ip to …` ("conflicting protocols")."""
-    nat = verdict.split(" ", 2) if verdict else []
-    if nat[:1] in (["snat"], ["dnat"]) and families != [nat[1]]:
+def _negated(value) -> tuple[str, object]:
+    """`{not: v}` -> ("!= ", v): the operator to render and the value to
+    resolve as the plain match would."""
+    if isinstance(value, dict) and "not" in value:
+        return "!= ", value["not"]
+    return "", value
+
+
+def _listed(expr: str, value) -> str:
+    neg, value = _negated(value)
+    items = value if isinstance(value, list) else [value]
+    return f"{expr} {neg}{_anon(list(dict.fromkeys(str(v) for v in items)))}"
+
+
+_FIELD_FAMILY = {"ttl": "ip", "hoplimit": "ip6"}
+
+
+def _family_bound(rule: dict):
+    bounds = [(key, fam) for key, fam in _FIELD_FAMILY.items() if key in rule]
+    proto_family = _PROTO_FAMILY.get(proto_name(rule.get("proto")))
+    if proto_family is not None:
+        bounds.insert(0, (f"proto: {rule['proto']}", proto_family))
+    if len({fam for _w, fam in bounds}) > 1:
         raise BuildError(
-            f"{nat[0]} to an {'IPv4' if nat[1] == 'ip' else 'IPv6'} target, but "
-            f"the rule matches {'IPv6' if nat[1] == 'ip' else 'IPv4'} addresses "
-            f"— a NAT rule's addresses and target are one family: {rule!r}"
+            f"{' and '.join(f'`{w}`' for w, _f in bounds)} belong to different IP "
+            f"families, so no packet matches the rule: {rule!r}"
         )
+    return bounds[0] if bounds else None
+
+
+_FAMILY_NAMES = {"ip": "IPv4", "ip6": "IPv6"}
+
+
+def _check_families(matched, acts: list, rule: dict) -> None:
+    """nft refuses `ip6 saddr … snat ip to …` ("conflicting protocols"): what a
+    rule does in one IP family (`_acts`) takes the family its matches pinned,
+    `matched` as (what, families) or None, and the family of each other."""
+    given = [matched] if matched else []
+    given += [(f"{what} is", [fam]) for what, fam in acts]
+    if not given:
+        return
+    first, first_fams = given[0]
+    for what, fams in given[1:]:
+        if fams != first_fams:
+            names = " and ".join(_FAMILY_NAMES[f] for f in first_fams)
+            raise BuildError(
+                f"{what} {_FAMILY_NAMES[fams[0]]}, but {first} {names} — a "
+                f"rule's matches, statements and NAT target are one family: "
+                f"{rule!r}"
+            )
 
 
 _KNOWN_RULE_KEYS = frozenset(
@@ -191,12 +233,18 @@ _KNOWN_RULE_KEYS = frozenset(
         "fib",
         "flags",
         "icmp-type",
+        "icmp-code",
+        "ct-status",
+        "pkttype",
+        "ttl",
+        "hoplimit",
         "meter",
         "limit",
         "quota",
         "log",
         "set-mark",
         "set-ct-mark",
+        "set-ct-zone",
         "set-mss",
         "flow-offload",
         "notrack",
@@ -220,6 +268,7 @@ _CONCAT_RULE_KEYS = frozenset(
         "log",
         "set-mark",
         "set-ct-mark",
+        "set-ct-zone",
         "set-mss",
         "flow-offload",
         "notrack",
@@ -274,6 +323,19 @@ def _unique_entries(rows, what: str) -> list[str]:
         seen[ident] = (value, source)
         out.append(f"{key} : {value}")
     return out
+
+
+def _concat_vmap_rows(match: list, entry) -> list[list]:
+    columns = []
+    for value in match:
+        values = value if isinstance(value, list) else [value]
+        if not values or any(isinstance(v, list | dict) for v in values):
+            raise BuildError(
+                f"concat vmap `match` column {value!r} takes one value or a "
+                f"non-empty list of values: {entry!r}"
+            )
+        columns.append(values)
+    return [list(row) for row in itertools.product(*columns)]
 
 
 class RuleRenderer:
@@ -334,68 +396,82 @@ class RuleRenderer:
         if "action" not in rule and not statements and not rule.get("counter"):
             raise BuildError(f"rule has neither an action nor a statement: {rule!r}")
 
-        addr = {k: self._addr(rule[k]) for k in ("saddr", "daddr") if k in rule}
+        addr, op = {}, {}
+        for k in ("saddr", "daddr"):
+            if k in rule:
+                op[k], value = _negated(rule[k])
+                addr[k] = self._addr(value)
+        family_bound = _family_bound(rule)
         if addr:
             families = sorted(set.intersection(*[set(a) for a in addr.values()]))
             if not families:
                 raise BuildError(f"rule mixes incompatible address families: {rule!r}")
             # icmp exists only in IPv4 and icmpv6 only in IPv6: the other
             # family's line could never match, so it isn't rendered
-            only = _PROTO_FAMILY.get(proto_name(rule.get("proto")))
-            if only is not None:
+            if family_bound is not None:
+                written, only = family_bound
                 if only not in families:
                     raise BuildError(
-                        f"`proto: {rule['proto']}` is {'IPv4' if only == 'ip' else 'IPv6'}"
+                        f"`{written}` is {'IPv4' if only == 'ip' else 'IPv6'}"
                         f"-only, but the rule's addresses are "
                         f"{'IPv6' if only == 'ip' else 'IPv4'}: {rule!r}"
                     )
                 families = [only]
+            matched = ("the rule's addresses are", families)
+        elif family_bound is not None:
+            written, only = family_bound
+            families = [only]
+            matched = (f"`{written}` is", families)
         else:
-            families = [None]
+            families, matched = [None], None
         verdict = self._verdict(rule["action"]) if "action" in rule else None
-        if addr:
-            _check_nat_family(verdict, families, rule)
+        _check_families(matched, self._acts(rule, verdict), rule)
 
         lines = []
         for fam in families:
             for flag_clause in flag_clauses:
                 parts: list[str] = []
-                if "iifname" in rule:
-                    parts.append(f"iifname {self._iface(rule['iifname'])}")
-                if "oifname" in rule:
-                    parts.append(f"oifname {self._iface(rule['oifname'])}")
                 # iif/oif match the interface *index* (resolved from the name at
                 # load): faster, but the ruleset fails to load if the interface
                 # is absent, and a recreated interface needs a reload. Prefer
                 # for static-named interfaces; see docs/best-practices.md §8a.
-                if "iif" in rule:
-                    parts.append(f"iif {self._iface(rule['iif'], index=True)}")
-                if "oif" in rule:
-                    parts.append(f"oif {self._iface(rule['oif'], index=True)}")
+                for key in ("iifname", "oifname", "iif", "oif"):
+                    if key in rule:
+                        neg, value = _negated(rule[key])
+                        iface = self._iface(value, index=key in ("iif", "oif"))
+                        parts.append(f"{key} {neg}{iface}")
                 for key in ("ether-saddr", "ether-daddr"):
                     if key in rule:
                         parts.append(_ether_match(key, rule[key]))
                 if "fib" in rule:
                     parts.append(self._fib(rule["fib"]))
-                if "saddr" in rule:
-                    parts.append(f"{fam} saddr {addr['saddr'][fam]}")
-                if "daddr" in rule:
-                    parts.append(f"{fam} daddr {addr['daddr'][fam]}")
+                if "pkttype" in rule:
+                    parts.append(_listed("meta pkttype", rule["pkttype"]))
+                for key in ("saddr", "daddr"):
+                    if key in addr:
+                        parts.append(f"{fam} {key} {op[key]}{addr[key][fam]}")
+                if "ttl" in rule:
+                    parts.append(_listed("ip ttl", rule["ttl"]))
+                if "hoplimit" in rule:
+                    parts.append(_listed("ip6 hoplimit", rule["hoplimit"]))
                 if rule.get("ct"):
                     parts.append("ct state " + ",".join(rule["ct"]))
+                if "ct-status" in rule:
+                    parts.append("ct status " + ",".join(rule["ct-status"]))
                 if "mark" in rule:
                     parts.append(f"meta mark {rule['mark']}")
                 if "ct-mark" in rule:
                     parts.append(f"ct mark {rule['ct-mark']}")
-                if "icmp-type" in rule:
+                icmp_keys = [k for k in ("icmp-type", "icmp-code") if k in rule]
+                if icmp_keys:
                     proto = proto_name(rule.get("proto"))
                     if proto not in ("icmp", "icmpv6"):
                         raise BuildError(
-                            f"icmp-type needs `proto: icmp` or `proto: icmpv6`, got {proto!r}: {rule!r}"
+                            f"{icmp_keys[0]} needs `proto: icmp` or `proto: icmpv6`, got {proto!r}: {rule!r}"
                         )
-                    types = rule["icmp-type"]
-                    types = types if isinstance(types, list) else [types]
-                    parts.append(f"{proto} type {_anon([str(t) for t in types])}")
+                    for key in icmp_keys:
+                        field = key.removeprefix("icmp-")
+                        parts.append(_listed(f"{proto} {field}", rule[key]))
                 else:
                     parts.extend(self._proto_ports(rule))
                 if flag_clause:
@@ -431,12 +507,7 @@ class RuleRenderer:
         # mapping is falsy, so test for False, not for truthiness)
         if "log" in rule and rule["log"] is not False:
             out.append(self._log(rule["log"]))
-        if "set-mark" in rule:
-            src = rule["set-mark"]
-            out.append(f"meta mark set {'ct mark' if src == 'ct-mark' else src}")
-        if "set-ct-mark" in rule:
-            src = rule["set-ct-mark"]
-            out.append(f"ct mark set {'meta mark' if src == 'mark' else src}")
+        out += self._mangle(rule)
         if "set-mss" in rule:
             mss = rule["set-mss"]
             target = "rt mtu" if str(mss) in ("pmtu", "rt-mtu", "rt_mtu") else str(mss)
@@ -454,6 +525,22 @@ class RuleRenderer:
             out.append(f"flow add @{name}")
         if rule.get("notrack"):
             out.append("notrack")
+        return out
+
+    def _mangle(self, rule: dict) -> list[str]:
+        out = []
+        if "set-mark" in rule:
+            src = rule["set-mark"]
+            if isinstance(src, dict):
+                src = self._mark_from_map("set-mark", src)
+            out.append(f"meta mark set {'ct mark' if src == 'ct-mark' else src}")
+        if "set-ct-mark" in rule:
+            src = rule["set-ct-mark"]
+            if isinstance(src, dict):
+                src = self._mark_from_map("set-ct-mark", src)
+            out.append(f"ct mark set {'meta mark' if src == 'mark' else src}")
+        if "set-ct-zone" in rule:
+            out.append(f"ct zone set {rule['set-ct-zone']}")
         return out
 
     # -- fib (routing lookup) ----------------------------------------------- #
@@ -515,6 +602,24 @@ class RuleRenderer:
             keyexpr = key
         timeout = f"timeout {spec['timeout']} " if spec.get("timeout") else ""
         return f"update @{name} {{ {keyexpr} {timeout}limit rate {rate} }}"
+
+    def _acts(self, rule: dict, verdict: str | None) -> list:
+        """What the rule does in one IP family: (what, 'ip' | 'ip6'). Read
+        after the statements and the verdict rendered, so they are valid."""
+        acts = []
+        meter = rule.get("meter")
+        if meter is not None and meter["key"] in ("saddr", "daddr"):
+            fam = "ip" if self.named[meter["set"]].type == "ipv4_addr" else "ip6"
+            acts.append((f"the meter @{meter['set']}", fam))
+        for key in ("set-mark", "set-ct-mark"):
+            spec = rule.get(key)
+            if isinstance(spec, dict) and spec["key"] in ("saddr", "daddr"):
+                fam = self._NAT_FAMILY[self.maps[spec["map"]].key_type]
+                acts.append((f"the {key} {spec['key']} lookup", fam))
+        nat = verdict.split(" ", 2) if verdict else []
+        if nat[:1] in (["snat"], ["dnat"]):
+            acts.append((f"the {nat[0]} target", nat[1]))
+        return acts
 
     def _counter(self, value) -> str:
         if value is True:
@@ -911,20 +1016,21 @@ class RuleRenderer:
                 )
             # `action: <verdict>` like a rule's, or the `jump:`/`goto:` shorthand
             v = self._vmap_verdict(rest.get("action", rest))
-            row_proto = self._row_proto(match, proto_col, keys)
-            cols = []
-            for kt, value in zip(keys, match, strict=True):
-                if kt in self._VMAP_ADDR:  # family-aware position
-                    kfam, toks = self._vmap_addr_tokens(kt, value)
-                    fam = self._one_family(kt, fam, kfam)
-                    cols.append(toks)
-                else:
-                    cols.append(self._concat_col_tokens(kt, value, row_proto))
-            for combo in itertools.product(*cols):
-                ident = combo
-                if proto_col is not None:  # `17 . 53` and `udp . 53` are one key
-                    ident = (*combo[:proto_col], row_proto, *combo[proto_col + 1 :])
-                rows.append((" . ".join(combo), v, match, ident))
+            for row in _concat_vmap_rows(match, entry):
+                row_proto = self._row_proto(row, proto_col, keys)
+                cols = []
+                for kt, value in zip(keys, row, strict=True):
+                    if kt in self._VMAP_ADDR:  # family-aware position
+                        kfam, toks = self._vmap_addr_tokens(kt, value)
+                        fam = self._one_family(kt, fam, kfam)
+                        cols.append(toks)
+                    else:
+                        cols.append(self._concat_col_tokens(kt, value, row_proto))
+                for combo in itertools.product(*cols):
+                    ident = combo
+                    if proto_col is not None:  # `17 . 53` and `udp . 53` are one key
+                        ident = (*combo[:proto_col], row_proto, *combo[proto_col + 1 :])
+                    rows.append((" . ".join(combo), v, match, ident))
         if any(k in self._VMAP_ADDR for k in keys) and fam is None:
             raise BuildError(
                 f"concat vmap with an address key needs at least one entry: {spec!r}"
@@ -966,6 +1072,13 @@ class RuleRenderer:
             raise BuildError(
                 f"vmap {keytype} value {value!r} is not a known interface group "
                 f"(define it under `interfaces:`)"
+            )
+        if keytype == "mark" and (
+            isinstance(value, bool) or not MARK_VALUE.match(str(value))
+        ):
+            raise BuildError(
+                f"vmap mark value {value!r} is not a mark (a number or 0x…, or a "
+                f"range a-b)"
             )
         return [str(value)]  # proto / mark / state literal
 
@@ -1026,11 +1139,8 @@ class RuleRenderer:
                 f"a concat rule (`set: {name}`) can't carry match keys {sorted(extra)}: {rule!r}"
             )
         _reject_offload_with_verdict(rule)
-        if (
-            "action" not in rule
-            and not self._statements(rule)
-            and not rule.get("counter")
-        ):
+        statements = self._statements(rule)
+        if "action" not in rule and not statements and not rule.get("counter"):
             raise BuildError(
                 f"concat rule has neither an action nor a statement: {rule!r}"
             )
@@ -1046,10 +1156,12 @@ class RuleRenderer:
             else:  # iifname / oifname: field name is the nft expression
                 exprs.append(f)
         verdict = self._verdict(rule["action"]) if "action" in rule else None
-        if s.concat_family:
-            _check_nat_family(verdict, [s.concat_family], rule)
+        matched = (
+            ("the set's addresses are", [s.concat_family]) if s.concat_family else None
+        )
+        _check_families(matched, self._acts(rule, verdict), rule)
         parts = [" . ".join(exprs) + f" @{name}"]
-        parts.extend(self._statements(rule))
+        parts.extend(statements)
         if rule.get("counter"):
             parts.append(self._counter(rule["counter"]))
         if verdict:
@@ -1163,43 +1275,37 @@ class RuleRenderer:
     }
     _NAT_FAMILY = {"ipv4_addr": "ip", "ipv6_addr": "ip6"}
 
-    def _nat_named_map(self, kind: str, spec: dict) -> str:
-        """`dnat/snat: {key, map: <name>, proto?}` -> `snat ip to oifname map
-        @name`: the target comes from a table's named map."""
+    def _named_map(self, what: str, spec: dict):
         unknown = set(spec) - {"key", "map", "proto"}
         if unknown:
-            raise BuildError(f"unknown {kind} map key(s) {sorted(unknown)}: {spec!r}")
+            raise BuildError(f"unknown {what} map key(s) {sorted(unknown)}: {spec!r}")
         name = spec["map"]
         if name not in self.maps:
             declared = ", ".join(sorted(self.maps)) or "none"
             raise BuildError(
-                f"{kind} map @{name} is not declared in the table's `maps:` "
+                f"{what} map @{name} is not declared in the table's `maps:` "
                 f"(declared: {declared})"
             )
-        m = self.maps[name]
-        fam = self._NAT_FAMILY.get(m.value_type)
-        if fam is None:
-            raise BuildError(
-                f"{kind} map @{name} holds {m.value_type}; a nat map's values are "
-                f"ipv4_addr or ipv6_addr"
-            )
+        return self.maps[name]
+
+    def _map_lookup(self, what: str, spec: dict, m) -> str:
         key = spec.get("key")
-        wanted = self._NAT_MAP_KEY_TYPES.get(key)
+        wanted = self._NAT_MAP_KEY_TYPES.get(key) if isinstance(key, str) else None
         if wanted is None:
             raise BuildError(
-                f"{kind} map key must be one of {', '.join(self._NAT_MAP_KEY_TYPES)}, "
+                f"{what} map key must be one of {', '.join(self._NAT_MAP_KEY_TYPES)}, "
                 f"got {key!r}"
             )
         proto = proto_name(spec.get("proto")) if "proto" in spec else None
         if wanted == "inet_service":
             if proto not in PORT_PROTOS:
                 raise BuildError(
-                    f"{kind} map key {key} needs `proto:` with ports "
+                    f"{what} map key {key} needs `proto:` with ports "
                     f"({', '.join(PORT_PROTOS)})"
                 )
             expr = f"{proto} {key}"
         elif proto is not None:
-            raise BuildError(f"{kind} map key {key} takes no `proto:`")
+            raise BuildError(f"{what} map key {key} takes no `proto:`")
         elif wanted == "addr":
             expr = f"{self._NAT_FAMILY.get(m.key_type, '?')} {key}"
             wanted = (
@@ -1211,16 +1317,39 @@ class RuleRenderer:
             expr = "meta mark" if key == "mark" else key
         if m.key_type != wanted:
             raise BuildError(
-                f"{kind} map @{name} is keyed by {m.key_type}, but `key: {key}` "
+                f"{what} map @{m.name} is keyed by {m.key_type}, but `key: {key}` "
                 f"looks up {wanted}"
             )
+        return f"{expr} map @{m.name}"
+
+    def _nat_named_map(self, kind: str, spec: dict) -> str:
+        """`dnat/snat: {key, map: <name>, proto?}` -> `snat ip to oifname map
+        @name`: the target comes from a table's named map."""
+        m = self._named_map(kind, spec)
+        fam = self._NAT_FAMILY.get(m.value_type)
+        if fam is None:
+            raise BuildError(
+                f"{kind} map @{m.name} holds {m.value_type}; a nat map's values are "
+                f"ipv4_addr or ipv6_addr"
+            )
+        lookup = self._map_lookup(kind, spec, m)
+        key = spec.get("key")
         if key in ("saddr", "daddr") and m.key_type != m.value_type:
             # `snat ip to ip6 saddr map @m` loads, and never translates a packet
             raise BuildError(
-                f"{kind} map @{name} maps {m.key_type} to {m.value_type}; a "
+                f"{kind} map @{m.name} maps {m.key_type} to {m.value_type}; a "
                 f"`key: {key}` lookup needs both of one family"
             )
-        return f"{kind} {fam} to {expr} map @{name}"
+        return f"{kind} {fam} to {lookup}"
+
+    def _mark_from_map(self, what: str, spec: dict) -> str:
+        m = self._named_map(what, spec)
+        if m.value_type != "mark":
+            raise BuildError(
+                f"{what} map @{m.name} holds {m.value_type}; a mark map's values "
+                f"are mark"
+            )
+        return self._map_lookup(what, spec, m)
 
     def _map_port_key(self, kind: str, val, proto: str) -> str:
         val = str(val)
@@ -1236,8 +1365,54 @@ class RuleRenderer:
 
 _FLOWTABLE_KEYS = frozenset({"name", "hook", "priority", "devices"})
 _CHAIN_KEYS = frozenset(
-    {"name", "hook", "type", "priority", "policy", "rules", "comment"}
+    {"name", "hook", "type", "priority", "policy", "devices", "rules", "comment"}
 )
+_DEVICE_HOOKS = frozenset({"ingress", "egress"})
+
+# What nft takes in a base chain, per table family: the hooks, and the types
+# beyond `filter` (which takes every hook of its family) with their hooks.
+_IP_HOOKS = ("prerouting", "input", "forward", "output", "postrouting")
+CHAIN_HOOKS = {
+    "ip": _IP_HOOKS,
+    "ip6": _IP_HOOKS,
+    "inet": (*_IP_HOOKS, "ingress"),
+    "arp": ("input", "output"),
+    "bridge": _IP_HOOKS,
+    "netdev": ("ingress", "egress"),
+}
+_TYPE_HOOKS = {
+    "nat": ("prerouting", "input", "output", "postrouting"),
+    "route": ("output",),
+}
+_TYPE_FAMILIES = ("ip", "ip6", "inet")
+_POLICIES = ("accept", "drop")
+
+
+def resolve_devices(groups, defs: Definitions, where: str) -> list[str]:
+    """The `devices:` of a flowtable or a device-bound chain: one interface
+    group or a list of them -> the quoted device tokens, each listed once."""
+    # one group or a list, like the rule keys; a bare string must not be
+    # read letter by letter
+    if isinstance(groups, str):
+        groups = [groups]
+    if not isinstance(groups, list) or not all(isinstance(g, str) for g in groups):
+        raise BuildError(
+            f"{where}: `devices:` takes an interface group or a list of them, "
+            f"got {groups!r}"
+        )
+    devices: list[str] = []
+    for dev in groups:
+        if dev not in defs.interfaces:
+            raise BuildError(
+                f"{where}: device {dev!r} is not a known interface group "
+                f"(define it under `interfaces:`)"
+            )
+        devices.extend(f'"{d}"' for d in defs.interface(dev))
+    # groups may share a device; nft refuses one listed twice ("File exists")
+    devices = list(dict.fromkeys(devices))
+    if not devices:
+        raise BuildError(f"{where} resolves to no devices")
+    return devices
 
 
 def build_flowtables(specs: list, defs: Definitions) -> list[Flowtable]:
@@ -1249,34 +1424,18 @@ def build_flowtables(specs: list, defs: Definitions) -> list[Flowtable]:
         if "name" not in spec:
             raise BuildError(f"flowtable needs a `name:`: {spec!r}")
         check_nft_name(spec["name"], "flowtable")
-        # one group or a list, like the rule keys; a bare string must not be
-        # read letter by letter
-        groups = spec.get("devices", [])
-        if isinstance(groups, str):
-            groups = [groups]
-        if not isinstance(groups, list) or not all(isinstance(g, str) for g in groups):
-            raise BuildError(
-                f"flowtable {spec['name']!r}: `devices:` takes an interface group "
-                f"or a list of them, got {groups!r}"
-            )
-        devices: list[str] = []
-        for dev in groups:
-            if dev not in defs.interfaces:
-                raise BuildError(
-                    f"flowtable {spec['name']!r}: device {dev!r} is not a known "
-                    f"interface group (define it under `interfaces:`)"
-                )
-            devices.extend(f'"{d}"' for d in defs.interface(dev))
-        # groups may share a device; nft refuses one listed twice ("File exists")
-        devices = list(dict.fromkeys(devices))
-        if not devices:
-            raise BuildError(f"flowtable {spec['name']!r} resolves to no devices")
         out.append(
             Flowtable(
                 name=spec["name"],
-                hook=spec.get("hook", "ingress"),
+                hook=_one_of(
+                    spec.get("hook", "ingress"),
+                    ("ingress",),
+                    f"flowtable {spec['name']!r}: `hook:`",
+                ),
                 priority=resolve_priority(spec.get("priority", 0)),
-                devices=devices,
+                devices=resolve_devices(
+                    spec.get("devices", []), defs, f"flowtable {spec['name']!r}"
+                ),
             )
         )
     return out
@@ -1293,14 +1452,40 @@ def _note_suffix(note) -> str:
     return f"  # {note}"
 
 
-def build_chain(spec: dict, renderer: RuleRenderer, annotate=None) -> Chain:
+def _one_of(value, allowed: tuple, what: str):
+    # a value renders as a bare nft token: anything else, a line break above
+    # all, would render as more statements or another chain
+    if not isinstance(value, str) or value not in allowed:
+        raise BuildError(f"{what} must be one of {', '.join(allowed)}, got {value!r}")
+    return value
+
+
+def _check_base_chain(chain: Chain, family: str) -> None:
+    where = f"chain {chain.name!r}"
+    in_family = f"{where} (table family {family})"
+    _one_of(chain.hook, CHAIN_HOOKS[family], f"{in_family}: `hook:`")
+    types = ("filter", *_TYPE_HOOKS) if family in _TYPE_FAMILIES else ("filter",)
+    _one_of(chain.type, types, f"{in_family}: `type:`")
+    if chain.type in _TYPE_HOOKS:
+        _one_of(
+            chain.hook,
+            _TYPE_HOOKS[chain.type],
+            f"{where}: a {chain.type} chain's `hook:`",
+        )
+    _one_of(chain.policy, _POLICIES, f"{where}: `policy:`")
+
+
+def build_chain(
+    spec: dict, renderer: RuleRenderer, annotate=None, *, family: str = "inet"
+) -> Chain:
+    """One chain of a table of ``family`` (`render_tables` passes the table's)."""
     unknown = set(spec) - _CHAIN_KEYS
     if unknown:
         raise BuildError(f"unknown chain key(s) {sorted(unknown)}: {spec!r}")
     if "name" not in spec:
         raise BuildError(f"chain needs a `name:`: {spec!r}")
     check_nft_name(spec["name"], "chain")
-    base_only = sorted(set(spec) & {"type", "priority", "policy"})
+    base_only = sorted(set(spec) & {"type", "priority", "policy", "devices"})
     if base_only and "hook" not in spec:
         # without a hook it's a regular chain (reached only by jump/goto), which
         # has no type/priority/policy — dropping them silently would leave an
@@ -1338,4 +1523,21 @@ def build_chain(spec: dict, renderer: RuleRenderer, annotate=None) -> Chain:
         chain.policy = spec.get(
             "policy", "drop" if chain.type == "filter" else "accept"
         )
+        _check_base_chain(chain, family)
+        # ingress and egress run per device: a chain without one loads and
+        # filters nothing, and the other hooks take none
+        if chain.hook in _DEVICE_HOOKS:
+            if "devices" not in spec:
+                raise BuildError(
+                    f"chain {spec['name']!r}: hook {chain.hook} needs `devices:` "
+                    f"(an interface group or a list of them)"
+                )
+            chain.devices = resolve_devices(
+                spec["devices"], renderer.defs, f"chain {spec['name']!r}"
+            )
+        elif "devices" in spec:
+            raise BuildError(
+                f"chain {spec['name']!r}: `devices:` goes with an ingress or "
+                f"egress hook, not {chain.hook}"
+            )
     return chain

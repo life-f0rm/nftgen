@@ -13,6 +13,87 @@ not a breaking change.
   Development tooling now installs through `uv` and `make deps`, from
   `uv.lock`.
 
+## 1.6.0 — 2026-11-26
+
+- New: `set-ct-zone:` statement. `set-ct-zone: 1` renders `ct zone set 1`,
+  the conntrack zone of the packet, a number 0-65535 or `0x…`; any
+  other value fails the build naming the key. Like `notrack:` it acts only
+  before conntrack, in a `priority: raw` chain at `prerouting` or `output`
+  or a chain it jumps to, and a flow needs it in both directions: a reply
+  without it is looked up in zone 0. Two routers that sync conntrack state
+  can keep a flow on one router's own uplink in a zone of its own, apart
+  from the partner's synced entries, without `raw:`.
+
+## 1.5.0 — 2026-11-18
+
+- New: match keys `pkttype:` (`meta pkttype`), `ttl:` and `hoplimit:`
+  (`ip ttl`, `ip6 hoplimit`), `icmp-code:` (`icmp code`, `icmpv6 code`) and
+  `ct-status:` (`ct status`). `pkttype`, `ttl` and `hoplimit` take
+  `{not: …}`, so the neighbour discovery check is
+  `hoplimit: {not: 255}` + `action: drop`. `ttl` renders only IPv4 lines and
+  `hoplimit` only IPv6 lines, like `proto: icmp`/`icmpv6`; a rule that pins
+  both families fails the build. The example fleet's hop-limit rule is
+  structured now instead of `raw:`.
+- New: `set-mark:` and `set-ct-mark:` from a named map.
+  `set-mark: {key: iifname, map: zone_marks}` renders
+  `meta mark set iifname map @zone_marks` (`ct mark set …` for
+  `set-ct-mark:`); the map is a table's `maps:` entry with `mark` values,
+  and `key` takes what a NAT map's does. Marking the source zone once in
+  prerouting lets the forward chain match `mark` (a rule key, a concat set
+  field, a vmap column) instead of repeating interface lists. A vmap
+  `mark` column now checks its values like the `mark:` key.
+- New: a list in a concat vmap `match:` column. `match: [[mgmt, dmz], wan]`
+  is the two rows `[mgmt, wan]` and `[dmz, wan]`, in every column (an
+  interface, an address, a port, a protocol, a mark or a state); lists in
+  two columns give every combination. A list there failed the build with a
+  Python error before (`unhashable type: 'list'`), and an empty or nested
+  list now fails naming the column.
+- Fix: a base chain's `hook:`, `type:` and `policy:`, a table's `family:`
+  and a flowtable's `hook:` must be values nft takes there, or the build
+  fails naming the key. They render as bare tokens, so a line break turned
+  the rest of the text into nft: `policy: "drop;\n accept"` rendered a
+  second line `accept;`, a rule that accepts everything the `drop` chain
+  sees, and nft loads it; a multi-line `hook:` or `type:` closed the chain
+  and opened another. The hook must be one of the table family's
+  (`egress` in `netdev` only, `ingress` in `netdev` or `inet`), `nat` and
+  `route` go in `ip`, `ip6` and `inet` only and on their hooks (`route` on
+  `output`), and `policy:` is `accept` or `drop`.
+
+## 1.4.0 — 2026-11-15
+
+- New: interface groups in concat set rows. An `iifname`/`oifname` field
+  takes a group of any size and the row expands to one element per device
+  (two groups give every combination), as `iifname: lan` does in a plain
+  rule and a concat vmap; a group of two devices failed the build before.
+  Address and port fields still take one value. An element that several
+  rows give is listed once.
+- New: negated matches. `saddr: {not: allowed}` renders
+  `ip saddr != @allowed`, `iifname: {not: lan}` renders
+  `iifname != { "lan0", "lan1" }`; on `saddr`, `daddr`, `iifname`,
+  `oifname`, `iif` and `oif`, with the value the plain key takes. A
+  negated address match covers only the address families of its value:
+  see
+  [best-practices §2c](docs/best-practices.md#2c-negation-everything-but).
+- New: base chains bound to devices. `devices:` on a chain with
+  `hook: ingress` or `egress` takes an interface group or a list and
+  renders `type filter hook ingress devices = { "wan0", "wwan0" }
+  priority 0; policy accept;`. `ingress` goes in a `netdev` or an `inet`
+  table, `egress` in a `netdev` table only. `devices:` on another hook
+  fails the build, and so does either hook without `devices:`
+  (`hook: ingress` alone rendered a chain on no device, which filters
+  nothing). What differs at ingress (no conntrack yet, ARP, fragments,
+  devices that come and go) is in
+  [best-practices §8f](docs/best-practices.md#8f-early-drops-at-ingress-device-chains).
+- Fix: a device name under `interfaces:` that could not be an interface
+  name fails the build: empty, longer than 15 bytes, `.` or `..`, or with a
+  double quote, a slash, a colon, a `%`, whitespace or a control character
+  in it (what the kernel takes as a name, less the quote). A double quote
+  ended the quoted name early, so the rest of the text rendered as nft
+  statements: `'wan0" accept #'` on a drop rule rendered
+  `iifname "wan0" accept #" drop`, which nft loads as an accept (`#` starts
+  a comment). The same text reached flowtable devices, `ifname` sets, maps
+  and vmaps.
+
 ## 1.3.0 — 2026-11-10
 
 - New: Ethernet address matches. `ether-saddr:` / `ether-daddr:` take a

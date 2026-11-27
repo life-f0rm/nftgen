@@ -8,7 +8,7 @@ unless noted.
 ## Table-level declarations
 
 A table's `raw:` list declares objects nftgen doesn't model: ct helpers,
-named quotas, named maps, sets with tuning, netdev device chains.
+named quotas, named verdict maps, sets with tuning.
 
 ```yaml
 tables:
@@ -63,11 +63,11 @@ The set is a `sets:` entry with `flags: [dynamic]`. With a rate limit, use the
 - raw: "ip saddr 192.168.10.55 meta nftrace set 1"   # then: nft monitor trace
 ```
 
-## Meta matches beyond mark
+## Matches without a key yet
 
 ```yaml
-- raw: "meta pkttype broadcast drop"
 - raw: "meta skuid 1000 accept"   # output chain
+- raw: "rt type 0 drop"           # IPv6 routing header type 0
 ```
 
 ## Now structured — use the key, not `raw:`
@@ -87,6 +87,12 @@ The set is a `sets:` entry with `flags: [dynamic]`. With a rate limit, use the
 | masked Ethernet matches | `ether-saddr:` / `ether-daddr:` with `match:` + `mask:` |
 | routing lookups, anti-spoofing | `fib:` |
 | notrack | `notrack: true` |
+| setting a conntrack zone | `set-ct-zone:` |
 | named data maps, NAT through one | table `maps:` + `snat: {key, map}` |
+| negated matches (`!=`) | `{not: …}` on an address or interface key |
+| netdev device chains | chain `devices:` with `hook: ingress` / `egress` |
+| packet type, TTL, hop limit | `pkttype:` / `ttl:` / `hoplimit:` |
+| ICMP codes | `icmp-code:` |
+| conntrack status (`dnat`, `snat`, …) | `ct-status:` |
 
 Every key: [DESIGN.md](../DESIGN.md). Candidates for a key: [TODO.md](../TODO.md).
